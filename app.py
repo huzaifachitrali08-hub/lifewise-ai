@@ -8,6 +8,15 @@ from pathlib import Path
 from PIL import Image
 
 import streamlit as st
+
+# Streamlit requires page configuration before any other Streamlit command.
+st.set_page_config(
+    page_title="LIFEWISE AI | Personal Growth & Goal Planner",
+    page_icon="🧭",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
 st.markdown("""
 <style>
 header {visibility: hidden !important;}
@@ -16,23 +25,16 @@ header {visibility: hidden !important;}
 [data-testid="stStatusWidget"] {display: none !important;}
 </style>
 """, unsafe_allow_html=True)
-st.markdown("""
-<style>
-header {display: none !important;}
-[data-testid="stToolbar"] {display: none !important;}
-[data-testid="stDecoration"] {display: none !important;}
-[data-testid="stStatusWidget"] {display: none !important;}
-.block-container {padding-top: 0rem !important; margin-top: -80px !important;}
-[data-testid="stMainBlock"] {padding-top: 0rem !important; margin-top: -80px !important;}
-section[data-testid="stMain"] > div {padding-top: 0rem !important;}
-</style>
-""", unsafe_allow_html=True)
 from dotenv import load_dotenv
+
+# Load local environment settings before importing the PostgreSQL database layer.
+load_dotenv()
 
 from db import (
     init_db, register_user, authenticate_user,
     get_profile, save_profile, save_profile_photo, save_community_visibility,
-    list_public_users, send_direct_message, get_direct_messages,
+    list_public_users, get_public_user, send_direct_message, get_direct_messages,
+    get_direct_message_attachment,
     list_conversations, mark_direct_messages_read, unread_direct_message_count,
     send_community_message, list_community_messages,
     delete_own_community_message, hide_community_messages_for_user, hide_direct_messages_for_user,
@@ -43,7 +45,7 @@ from db import (
     save_goal_checkin, list_goal_checkins, add_goal_problem, list_goal_problems,
     update_goal_problem_status, add_goal_evidence, list_goal_evidence,
     get_goal_evidence_file, reschedule_pending_goal_actions,
-    add_memory, list_memories, get_approved_memories,
+    add_memory, list_memories, get_approved_memories, count_approved_memories,
     update_memory, delete_memory,
     save_message, recent_messages, clear_chat
 )
@@ -52,15 +54,14 @@ from action_engine import build_action_plan, build_smart_action_plan, detect_goa
 import pandas as pd
 from streamlit_autorefresh import st_autorefresh
 
-load_dotenv()
-init_db()
+@st.cache_resource(show_spinner=False)
+def _initialize_database_once():
+    """Initialize schema once per Streamlit server process, not on every rerun."""
+    init_db()
+    return True
 
-st.set_page_config(
-    page_title="LIFEWISE AI | Personal Growth & Goal Planner",
-    page_icon="🧭",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
+
+_initialize_database_once()
 
 APP_DIR = Path(__file__).parent
 LOGO_PATH = APP_DIR / "lifewise_logo.png"
@@ -153,7 +154,7 @@ def show_brand():
             st.markdown("# 🧭 LIFEWISE AI")
         st.markdown('<div class="lw-brand-copy">Your personal AI counselor · Learn · Grow · Achieve</div>', unsafe_allow_html=True)
     with status_col:
-        st.markdown('<div style="height:40px"></div><div class="lw-status"><span class="lw-dot"></span> Ready to help</div>', unsafe_allow_html=True)
+        st.markdown('<div style="height:20px"></div><div class="lw-status"><span class="lw-dot"></span> Ready to help</div>', unsafe_allow_html=True)
 
 
 def show_authentication():
@@ -200,13 +201,17 @@ def show_authentication():
                 login_password = st.text_input("Password", type="password")
                 submitted = st.form_submit_button("Log in", type="primary", use_container_width=True)
             if submitted:
-                user = authenticate_user(login_email, login_password)
-                if user:
-                    st.session_state["user"] = user
-                    st.session_state.pop("guest_mode", None)
-                    st.rerun()
+                try:
+                    user = authenticate_user(login_email, login_password)
+                except Exception:
+                    st.error("LIFEWISE AI could not verify your account because the database request failed. Check the Supabase connection and VS Code terminal for the technical error. Your account has not been changed.")
                 else:
-                    st.error("Incorrect email address or password.")
+                    if user:
+                        st.session_state["user"] = user
+                        st.session_state.pop("guest_mode", None)
+                        st.rerun()
+                    else:
+                        st.error("Email address or password is incorrect. If this is a newly created account, try the exact password used during registration. Your account data has not been deleted.")
         with register_tab:
             with st.form("register_form"):
                 new_email = st.text_input("Email address", placeholder="you@example.com")
@@ -217,24 +222,33 @@ def show_authentication():
                 if new_password != confirm_password:
                     st.error("The passwords do not match.")
                 else:
-                    ok, message, user = register_user(new_email, new_password)
-                    if ok:
-                        st.session_state["user"] = user
-                        st.success(message)
-                        st.rerun()
+                    try:
+                        ok, message, user = register_user(new_email, new_password)
+                    except Exception:
+                        st.error("LIFEWISE AI could not finish account creation because the database request failed. Check the VS Code terminal for the technical error. Do not repeatedly submit the form until the connection is checked.")
                     else:
-                        st.error(message)
+                        if ok:
+                            st.session_state["user"] = user
+                            st.success(message)
+                            st.rerun()
+                        else:
+                            st.error(message)
         st.markdown("</div>", unsafe_allow_html=True)
     st.caption("Guest conversations are temporary. Registered accounts keep their own private profile, goals, memories and chat history.")
 
 
 def show_onboarding(user_id):
+    completed_key = f"onboarding_complete_{user_id}"
+    if st.session_state.get(completed_key):
+        return False
+
     profile = get_profile(user_id)
     goals = list_goals(user_id)
     has_profile = bool(profile.get("name", "").strip() and profile.get("education", "").strip())
     has_goal = len(goals) > 0
 
     if has_profile and has_goal:
+        st.session_state[completed_key] = True
         return False
 
     st.title("🧭 Let's set up your LIFEWISE AI profile")
@@ -328,100 +342,109 @@ def show_sidebar(user_id=None, account_email=None, guest=False):
             st.rerun()
 
         st.divider()
-        profile = get_profile(user_id)
-        st.subheader("Your profile")
-        if profile.get("profile_photo"):
-            st.image(profile["profile_photo"], width=120)
-        with st.form("profile_form"):
-            name = st.text_input("Preferred name", value=profile.get("name", ""))
-            education = st.text_input("Education", value=profile.get("education", ""))
-            age = st.number_input("Age (optional; enter 0 to leave blank)", min_value=0, max_value=120,
-                                  value=int(profile.get("age") or 0), step=1, key="sidebar_profile_age")
-            gender_options = ["", "Female", "Male", "Non-binary", "Prefer not to say", "Other"]
-            saved_gender = profile.get("gender", "")
-            gender = st.selectbox("Gender (optional)", gender_options,
-                                  index=gender_options.index(saved_gender) if saved_gender in gender_options else 0,
-                                  key="sidebar_profile_gender")
-            location = st.text_input("Location (optional)", value=profile.get("location", ""),
-                                     placeholder="City, country", key="sidebar_profile_location")
-            interests = st.text_area("Interests", value=profile.get("interests", ""))
-            skills = st.text_area("Skills", value=profile.get("skills", ""))
-            preferences = st.text_area(
-                "How should the AI guide you?",
-                value=profile.get(
-                    "preferences", "Explain step by step and use practical examples."
-                )
-            )
-            uploaded_photo = st.file_uploader(
-                "Change profile photo", type=["jpg", "jpeg", "png"],
-                help="JPG or PNG, maximum 3 MB."
-            )
-            remove_photo = st.checkbox("Remove my current photo")
-            show_in_community = st.checkbox(
-                "Show my profile in Community",
-                value=bool(profile.get("community_visible", 0)),
-                help="When enabled, your name, photo, education, interests and optional age, gender and location can be seen by community members."
-            )
-            if st.form_submit_button("Save profile"):
-                save_profile(user_id, name, education, interests, skills, preferences, age, gender, location)
-                try:
-                    if uploaded_photo is not None:
-                        save_profile_photo(user_id, prepare_profile_photo(uploaded_photo))
-                    elif remove_photo:
-                        save_profile_photo(user_id, None)
-                    save_community_visibility(user_id, show_in_community)
-                except ValueError as error:
-                    st.error(str(error))
-                    return
-                st.success("Profile saved.")
-                st.rerun()
+        if st.button("👤 Profile settings", key="sidebar_toggle_profile", use_container_width=True):
+            st.session_state["sidebar_profile_open"] = not st.session_state.get("sidebar_profile_open", False)
+            st.rerun()
+        if st.button("🧠 Manage memories", key="sidebar_toggle_memories", use_container_width=True):
+            st.session_state["sidebar_memories_open"] = not st.session_state.get("sidebar_memories_open", False)
+            st.rerun()
 
-        st.divider()
-        st.subheader("🧠 Your memories")
-        with st.form("memory_form", clear_on_submit=True):
-            memory_text = st.text_area(
-                "What should LIFEWISE AI remember?",
-                placeholder="Example: I am learning Python."
-            )
-            category = st.selectbox("Category", MEMORY_CATEGORIES)
-            approved = st.checkbox("Allow AI to use this memory", value=True)
-            if st.form_submit_button("Save memory"):
-                if memory_text.strip():
-                    add_memory(user_id, memory_text, category, approved)
-                    st.success("Memory saved.")
-                    st.rerun()
-                else:
-                    st.warning("Please enter a memory.")
-
-        query = st.text_input("Search memories", placeholder="Search saved memories")
-        category_filter = st.selectbox(
-            "Filter memories", ["All"] + MEMORY_CATEGORIES
-        )
-        memories = list_memories(
-            user_id, include_pending=True, category=category_filter,
-            query=query, limit=100
-        )
-        for memory in memories:
-            with st.expander(
-                f"{memory['category']} · {'Approved' if memory['approved'] else 'Not approved'}"
-            ):
-                st.write(memory["content"])
-                with st.form(f"edit_memory_{memory['id']}"):
-                    edited = st.text_area("Edit memory", value=memory["content"])
-                    cat = st.selectbox(
-                        "Category", MEMORY_CATEGORIES,
-                        index=MEMORY_CATEGORIES.index(
-                            memory["category"] if memory["category"] in MEMORY_CATEGORIES else "General"
-                        )
+        if st.session_state.get("sidebar_profile_open", False):
+            profile = get_profile(user_id)
+            st.subheader("Your profile")
+            if profile.get("profile_photo"):
+                st.image(profile["profile_photo"], width=120)
+            with st.form("profile_form"):
+                name = st.text_input("Preferred name", value=profile.get("name", ""))
+                education = st.text_input("Education", value=profile.get("education", ""))
+                age = st.number_input("Age (optional; enter 0 to leave blank)", min_value=0, max_value=120,
+                                      value=int(profile.get("age") or 0), step=1, key="sidebar_profile_age")
+                gender_options = ["", "Female", "Male", "Non-binary", "Prefer not to say", "Other"]
+                saved_gender = profile.get("gender", "")
+                gender = st.selectbox("Gender (optional)", gender_options,
+                                      index=gender_options.index(saved_gender) if saved_gender in gender_options else 0,
+                                      key="sidebar_profile_gender")
+                location = st.text_input("Location (optional)", value=profile.get("location", ""),
+                                         placeholder="City, country", key="sidebar_profile_location")
+                interests = st.text_area("Interests", value=profile.get("interests", ""))
+                skills = st.text_area("Skills", value=profile.get("skills", ""))
+                preferences = st.text_area(
+                    "How should the AI guide you?",
+                    value=profile.get(
+                        "preferences", "Explain step by step and use practical examples."
                     )
-                    allow = st.checkbox("Approved for AI use", value=bool(memory["approved"]))
-                    if st.form_submit_button("Update"):
-                        if edited.strip():
-                            update_memory(user_id, memory["id"], edited, cat, allow)
-                            st.rerun()
-                if st.button("Delete memory", key=f"delete_memory_{memory['id']}"):
-                    delete_memory(user_id, memory["id"])
+                )
+                uploaded_photo = st.file_uploader(
+                    "Change profile photo", type=["jpg", "jpeg", "png"],
+                    help="JPG or PNG, maximum 3 MB."
+                )
+                remove_photo = st.checkbox("Remove my current photo")
+                show_in_community = st.checkbox(
+                    "Show my profile in Community",
+                    value=bool(profile.get("community_visible", 0)),
+                    help="When enabled, your name, photo, education, interests and optional age, gender and location can be seen by community members."
+                )
+                if st.form_submit_button("Save profile"):
+                    save_profile(user_id, name, education, interests, skills, preferences, age, gender, location)
+                    try:
+                        if uploaded_photo is not None:
+                            save_profile_photo(user_id, prepare_profile_photo(uploaded_photo))
+                        elif remove_photo:
+                            save_profile_photo(user_id, None)
+                        save_community_visibility(user_id, show_in_community)
+                    except ValueError as error:
+                        st.error(str(error))
+                        return
+                    st.success("Profile saved.")
                     st.rerun()
+
+
+        if st.session_state.get("sidebar_memories_open", False):
+            st.subheader("🧠 Your memories")
+            with st.form("memory_form", clear_on_submit=True):
+                memory_text = st.text_area(
+                    "What should LIFEWISE AI remember?",
+                    placeholder="Example: I am learning Python."
+                )
+                category = st.selectbox("Category", MEMORY_CATEGORIES)
+                approved = st.checkbox("Allow AI to use this memory", value=True)
+                if st.form_submit_button("Save memory"):
+                    if memory_text.strip():
+                        add_memory(user_id, memory_text, category, approved)
+                        st.success("Memory saved.")
+                        st.rerun()
+                    else:
+                        st.warning("Please enter a memory.")
+
+            query = st.text_input("Search memories", placeholder="Search saved memories")
+            category_filter = st.selectbox(
+                "Filter memories", ["All"] + MEMORY_CATEGORIES
+            )
+            memories = list_memories(
+                user_id, include_pending=True, category=category_filter,
+                query=query, limit=100
+            )
+            for memory in memories:
+                with st.expander(
+                    f"{memory['category']} · {'Approved' if memory['approved'] else 'Not approved'}"
+                ):
+                    st.write(memory["content"])
+                    with st.form(f"edit_memory_{memory['id']}"):
+                        edited = st.text_area("Edit memory", value=memory["content"])
+                        cat = st.selectbox(
+                            "Category", MEMORY_CATEGORIES,
+                            index=MEMORY_CATEGORIES.index(
+                                memory["category"] if memory["category"] in MEMORY_CATEGORIES else "General"
+                            )
+                        )
+                        allow = st.checkbox("Approved for AI use", value=bool(memory["approved"]))
+                        if st.form_submit_button("Update"):
+                            if edited.strip():
+                                update_memory(user_id, memory["id"], edited, cat, allow)
+                                st.rerun()
+                    if st.button("Delete memory", key=f"delete_memory_{memory['id']}"):
+                        delete_memory(user_id, memory["id"])
+                        st.rerun()
 
 
 def scroll_chat_to_latest():
@@ -690,17 +713,9 @@ def _save_goal_action_status(user_id, action_id, status):
         if not saved:
             st.session_state["goal_action_error"] = "This action could not be found. Refresh the page and try again."
             return
-        # Verify the committed value using the same account and action ownership.
-        matching_goals = [g for g in list_goals(user_id)]
-        verified = False
-        for goal in matching_goals:
-            for action in list_goal_actions(user_id, goal["id"]):
-                if action.get("id") == action_id and action.get("status") == status:
-                    verified = True
-                    break
-            if verified:
-                break
-        if verified:
+        # The database helper commits and reads the value back before returning.
+        # Do not derive confirmation from stale widget/session-state values.
+        if saved:
             st.session_state["goal_action_flash"] = messages.get(status, "Action status updated.")
             st.session_state.pop("goal_action_error", None)
         else:
@@ -1080,7 +1095,12 @@ def show_community(user_id):
     else:
         st.markdown("### 💬 Community group chat")
         st.caption("Messages here are visible to all opted-in community members. Do not share private or sensitive information.")
-        st_autorefresh(interval=8000, limit=None, key="community_chat_refresh")
+        community_auto_refresh = st.toggle(
+            "Auto-refresh community (every 20 seconds)", value=False,
+            key="community_auto_refresh_enabled"
+        )
+        if community_auto_refresh:
+            st_autorefresh(interval=20000, limit=None, key="community_chat_refresh_20s")
 
         # Conversation history stays above; chat controls are grouped at the bottom.
         posts = list_community_messages(limit=100, viewer_id=user_id)
@@ -1179,23 +1199,33 @@ def show_community(user_id):
                                 st.caption(" · ".join(member_details))
                             if member.get("interests"):
                                 st.write(member["interests"][:180])
-                        if st.button("Message privately", key=f"community_message_{member['id']}", type="primary", use_container_width=True):
+                        if st.button("💬 Message privately", key=f"community_message_{member['id']}", type="primary", use_container_width=True):
                             st.session_state["selected_dm_user"] = int(member["id"])
-                            st.info("Conversation selected. Open the Messages tab to chat.")
+                            st.session_state["pending_navigation"] = "Messages"
+                            st.rerun()
 
 
 def show_messages(user_id):
-    st.subheader("💬 Private messages")
-    st.caption("Only you and the selected recipient can view this conversation.")
-    st_autorefresh(interval=8000, limit=None, key="private_message_refresh")
+    st.subheader("💬 Your private messages")
+    st.caption("A private space for one-to-one conversations. Only the two participants can view a chat.")
 
-    conversations = list_conversations(user_id, limit=100)
+    # Automatic polling is opt-in: the old 8-second timer reran the whole Streamlit
+    # script even when the user was reading another conversation.
+    auto_refresh_col, refresh_col = st.columns([3, 1])
+    with auto_refresh_col:
+        auto_refresh = st.toggle("Auto-refresh messages (every 20 seconds)", value=False,
+                                 key="private_messages_auto_refresh")
+    with refresh_col:
+        refresh_clicked = st.button("↻ Refresh", key="refresh_private_messages", use_container_width=True)
+    if auto_refresh:
+        st_autorefresh(interval=20000, limit=None, key="private_message_refresh_20s")
+
+    conversations = list_conversations(user_id, limit=60)
     conversation_map = {int(row["other_id"]): row for row in conversations}
     selected_from_community = st.session_state.get("selected_dm_user")
-    if selected_from_community and int(selected_from_community) not in conversation_map:
-        visible = list_public_users(exclude_user_id=user_id, limit=500)
-        selected_member = next((m for m in visible if int(m["id"]) == int(selected_from_community)), None)
-        if selected_member:
+    if selected_from_community:
+        selected_member = get_public_user(int(selected_from_community))
+        if selected_member and int(selected_from_community) not in conversation_map:
             conversation_map[int(selected_member["id"])] = {
                 "other_id": int(selected_member["id"]), "name": selected_member.get("name"),
                 "profile_photo": selected_member.get("profile_photo"),
@@ -1203,73 +1233,103 @@ def show_messages(user_id):
             }
 
     if not conversation_map:
-        st.info("You do not have any messages yet. Visit Community and choose a member to start a conversation.")
+        st.info("You do not have any conversations yet. Visit Community and choose a member to start one.")
         return
 
     ids = list(conversation_map.keys())
-    default_index = ids.index(int(selected_from_community)) if selected_from_community and int(selected_from_community) in ids else 0
-    selected_id = st.selectbox(
-        "Choose a conversation", ids, index=default_index,
-        format_func=lambda item_id: (
-            f"{conversation_map[item_id].get('name') or 'LIFEWISE member'}"
-            + (f" · {conversation_map[item_id].get('unread_count', 0)} new" if conversation_map[item_id].get('unread_count') else "")
-        ),
-        key="direct_message_conversation"
-    )
-    selected = conversation_map[int(selected_id)]
-    title_col, refresh_col = st.columns([5, 1])
-    with title_col:
-        st.markdown(f"### {selected.get('name') or 'LIFEWISE member'}")
-    with refresh_col:
-        refresh_clicked = st.button("↻ Refresh", key="refresh_private_messages", use_container_width=True)
+    default_id = (int(selected_from_community)
+                  if selected_from_community and int(selected_from_community) in conversation_map
+                  else ids[0])
+    # Community's Message button should override any previously selected chat.
+    if selected_from_community and int(selected_from_community) in conversation_map:
+        st.session_state["direct_message_conversation"] = default_id
+        st.session_state.pop("selected_dm_user", None)
+    left, right = st.columns([1, 2.2], gap="large")
+    with left:
+        st.markdown("### Conversations")
+        selected_id = st.radio(
+            "Choose a conversation", ids, index=ids.index(default_id),
+            format_func=lambda item_id: (
+                f"{conversation_map[item_id].get('name') or 'LIFEWISE member'}"
+                + (f" · {conversation_map[item_id].get('unread_count', 0)} new"
+                   if conversation_map[item_id].get('unread_count') else "")
+            ),
+            key="direct_message_conversation",
+            label_visibility="collapsed"
+        )
+    selected_id = int(selected_id)
+    selected = conversation_map[selected_id]
+    with right:
+        title_col, status_col = st.columns([4, 1])
+        with title_col:
+            st.markdown(f"### {selected.get('name') or 'LIFEWISE member'}")
+            st.caption("Private conversation")
+        with status_col:
+            st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+            st.caption("🔒 Private")
 
-    # Force a fresh database read on every refresh click; no cached conversation data is used.
-    if refresh_clicked:
-        st.session_state["private_message_last_refresh"] = datetime.now().isoformat(timespec="seconds")
-        st.toast("Conversation refreshed", icon="🔄")
-    mark_direct_messages_read(user_id, selected_id)
-    messages = get_direct_messages(user_id, selected_id, limit=100)
-    my_profile = get_profile(user_id) or {}
-    if not messages:
-        st.info("This is the beginning of your conversation. Send a friendly message below.")
-    for index, message in enumerate(messages):
-        mine = int(message["sender_id"]) == int(user_id)
-        message_avatar = my_profile.get("profile_photo") if mine else message.get("sender_photo")
-        if not message_avatar:
-            message_avatar = "🙂" if mine else "👤"
-        with st.chat_message("user" if mine else "assistant", avatar=message_avatar):
-            st.markdown(message["content"])
+        # Mark read only when there are unread incoming messages for this pair.
+        if int(selected.get("unread_count") or 0) > 0:
+            mark_direct_messages_read(user_id, selected_id)
+        messages = get_direct_messages(user_id, selected_id, limit=60)
+        if not messages:
+            st.info("This is the beginning of your conversation. Send a friendly message below.")
+        my_profile = get_profile(user_id) or {}
+        for message in messages:
+            mine = int(message["sender_id"]) == int(user_id)
+            message_avatar = my_profile.get("profile_photo") if mine else message.get("sender_photo")
+            if not message_avatar:
+                message_avatar = "🙂" if mine else "👤"
+            with st.chat_message("user" if mine else "assistant", avatar=message_avatar):
+                if message.get("content"):
+                    st.markdown(message["content"])
+                try:
+                    stamp = message["created_at"].strftime("%b %d · %I:%M %p") if hasattr(message.get("created_at"), "strftime") else datetime.fromisoformat(str(message.get("created_at"))).strftime("%b %d · %I:%M %p")
+                except (TypeError, ValueError):
+                    stamp = str(message.get("created_at") or "")
+                st.caption(("You" if mine else (message.get("sender_name") or "Member")) + (f" · {stamp}" if stamp else ""))
+                if message.get("attachment_name"):
+                    attachment_id = int(message["id"])
+                    requested_attachment = st.session_state.get("requested_dm_attachment")
+                    if requested_attachment == attachment_id:
+                        attachment = get_direct_message_attachment(user_id, selected_id, attachment_id)
+                        if attachment and attachment.get("attachment_data") is not None:
+                            size_mb = (attachment.get("attachment_size") or 0) / (1024 * 1024)
+                            st.download_button(
+                                f"⬇ Download {attachment['attachment_name']} · {size_mb:.2f} MB",
+                                data=attachment["attachment_data"],
+                                file_name=attachment["attachment_name"],
+                                mime=attachment.get("attachment_mime") or "application/octet-stream",
+                                key=f"download_direct_{attachment_id}")
+                    elif st.button(f"📎 Load attachment: {message['attachment_name']}",
+                                   key=f"load_direct_attachment_{attachment_id}"):
+                        st.session_state["requested_dm_attachment"] = attachment_id
+                        st.rerun()
+
+        scroll_chat_to_latest()
+        with st.form(f"private_message_form_{selected_id}", clear_on_submit=True):
+            message_text = st.text_input("Write a private message...", label_visibility="collapsed",
+                                         placeholder="Write a private message...")
+            message_file = st.file_uploader("Attach a file (optional)", type=ALLOWED_ATTACHMENT_TYPES,
+                                            help="One file, maximum 10 MB.", key=f"dm_file_{selected_id}")
+            send_clicked = st.form_submit_button("➤ Send message", type="primary", use_container_width=True)
+        if send_clicked:
             try:
-                stamp = datetime.fromisoformat(message["created_at"]).strftime("%b %d · %I:%M %p")
-            except (TypeError, ValueError):
-                stamp = message.get("created_at", "")
-            st.caption(("You" if mine else (message.get("sender_name") or "Member")) + (f" · {stamp}" if stamp else ""))
-            show_message_attachment(message, f"direct_{message['id']}")
+                attachment = prepare_attachment(message_file)
+                if not (message_text or "").strip() and attachment is None:
+                    st.warning("Write a message or attach a file.")
+                else:
+                    send_direct_message(user_id, selected_id, message_text or "", attachment)
+                    st.rerun()
+            except ValueError as error:
+                st.error(str(error))
 
-    # Keep the newest message and composer in view after sending or auto-refresh.
-    scroll_chat_to_latest()
-    with st.form("private_message_form", clear_on_submit=True):
-        message_text = st.text_input("Write a private message...", label_visibility="collapsed", placeholder="Write a private message...")
-        message_file = st.file_uploader("Attach a file (optional)", type=ALLOWED_ATTACHMENT_TYPES, help="One file, maximum 10 MB.", key=f"dm_file_{selected_id}")
-        send_clicked = st.form_submit_button("Send message", type="primary")
-    if send_clicked:
-        try:
-            attachment = prepare_attachment(message_file)
-            if not (message_text or "").strip() and attachment is None:
-                st.warning("Write a message or attach a file.")
-            else:
-                send_direct_message(user_id, selected_id, message_text or "", attachment)
+        with st.expander("Conversation settings"):
+            st.caption("Clear this conversation from your own account only. The other person keeps their copy.")
+            if st.button("🧹 Clear chat for me", key=f"clear_private_chat_{user_id}_{selected_id}", use_container_width=True):
+                hidden_count = hide_direct_messages_for_user(user_id, selected_id)
+                st.success(f"Conversation cleared from your view ({hidden_count} message(s)).")
                 st.rerun()
-        except ValueError as error:
-            st.error(str(error))
-
-    st.divider()
-    st.caption("Clear this private conversation from your own account. The other person will still see their copy.")
-    if st.button("🧹 Clear chat for me", key=f"clear_private_chat_{user_id}_{selected_id}", use_container_width=True):
-        hidden_count = hide_direct_messages_for_user(user_id, selected_id)
-        st.success(f"Conversation cleared from your view ({hidden_count} message(s)).")
-        st.rerun()
-
 
 def show_profile_page(user_id):
     profile = get_profile(user_id)
@@ -1298,7 +1358,7 @@ def show_profile_page(user_id):
 def show_overview(user_id, email):
     profile = get_profile(user_id)
     goals = list_goals(user_id)
-    memories = get_approved_memories(user_id, limit=200)
+    memory_count = count_approved_memories(user_id)
     unread = unread_direct_message_count(user_id)
     active = sum(1 for g in goals if str(g.get("status", "")).lower() not in ("completed", "done"))
     completed = len(goals) - active
@@ -1307,7 +1367,7 @@ def show_overview(user_id, email):
     st.markdown("### Your workspace")
     st.caption("A quick view of your progress and the tools available to you.")
     cols = st.columns(4)
-    for col, (label, value) in zip(cols, [("Active goals", active), ("Completed goals", completed), ("Saved memories", len(memories)), ("Unread messages", unread)]):
+    for col, (label, value) in zip(cols, [("Active goals", active), ("Completed goals", completed), ("Saved memories", memory_count), ("Unread messages", unread)]):
         with col:
             st.markdown(f'<div class="lw-metric"><div class="lw-metric-label">{label}</div><div class="lw-metric-value">{value}</div></div>', unsafe_allow_html=True)
     st.write("")
@@ -1329,6 +1389,9 @@ def show_overview(user_id, email):
 
 
 def show_registered_app(user):
+    pending_navigation = st.session_state.pop("pending_navigation", None)
+    if pending_navigation in ["Overview", "AI Counselor", "Goals", "Community", "Messages", "Profile"]:
+        st.session_state["main_navigation"] = pending_navigation
     user_id = user["id"]
     email = user.get("email") or user["username"]
     if show_onboarding(user_id):

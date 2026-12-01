@@ -1,254 +1,149 @@
 import hashlib
+import os
 import hmac
 import re
 import secrets
-import sqlite3
+import threading
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "lifewise.db"
+
+def _supabase_db_url():
+    """Read the server-side Supabase PostgreSQL URL without exposing it to users."""
+    value = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL")
+    if value:
+        return value
+    try:
+        import streamlit as st
+        return st.secrets.get("SUPABASE_DB_URL") or st.secrets.get("DATABASE_URL")
+    except Exception:
+        return None
+
+
+class _PGCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self._inserted_id = None
+    @property
+    def lastrowid(self):
+        if self._inserted_id is None:
+            row = self._cursor.fetchone()
+            self._inserted_id = row["id"] if row else None
+        return self._inserted_id
+    @property
+    def rowcount(self): return self._cursor.rowcount
+    def fetchone(self): return self._cursor.fetchone()
+    def fetchall(self): return self._cursor.fetchall()
+
+
+class _PGConnection:
+    """Small DB-API adapter backed by a pooled PostgreSQL connection."""
+    _ID_INSERT_TABLES = {"users", "user_memories", "user_goals", "goal_actions", "goal_problems", "goal_evidence"}
+    def __init__(self, pool_or_raw):
+        self.pool = pool_or_raw if hasattr(pool_or_raw, "connection") else None
+        self.raw = pool_or_raw if self.pool is None else None
+        self._connection_context = None
+
+    def __enter__(self):
+        if self.pool is not None:
+            self._connection_context = self.pool.connection()
+            self.raw = self._connection_context.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._connection_context is not None:
+            return self._connection_context.__exit__(exc_type, exc, tb)
+        if self.raw is not None and hasattr(self.raw, "__exit__"):
+            return self.raw.__exit__(exc_type, exc, tb)
+        return False
+    def execute(self, sql, params=()):
+        query = sql.replace("?", "%s")
+        query = re.sub(r"\s+COLLATE\s+NOCASE", "", query, flags=re.I)
+        query = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", query, flags=re.I)
+        if re.match(r"\s*INSERT\s+INTO", query, flags=re.I) and re.search(r"INSERT\s+INTO\s+(users|user_memories|user_goals|goal_actions|goal_problems|goal_evidence)\b", query, flags=re.I) and "RETURNING" not in query.upper():
+            query = query.rstrip().rstrip(";") + " RETURNING id"
+        if re.match(r"\s*INSERT\s+INTO", query, flags=re.I) and "OR IGNORE" not in query.upper() and sql.lstrip().upper().startswith("INSERT OR IGNORE"):
+            query += " ON CONFLICT DO NOTHING"
+        elif sql.lstrip().upper().startswith("INSERT OR IGNORE"):
+            query = query.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        return _PGCursor(self.raw.execute(query, params))
+    def executemany(self, sql, params):
+        query = sql.replace("?", "%s")
+        query = re.sub(r"\s+COLLATE\s+NOCASE", "", query, flags=re.I)
+        # psycopg 3 exposes executemany() on Cursor, not Connection.
+        # Keep the raw-executemany fallback for lightweight DB-API test doubles.
+        cursor_factory = getattr(self.raw, "cursor", None)
+        cursor = cursor_factory() if callable(cursor_factory) else self.raw
+        cursor.executemany(query, params)
+        return _PGCursor(cursor)
+
 PBKDF2_ITERATIONS = 310_000
 
 
+_PG_POOL = None
+_PG_POOL_URL_FINGERPRINT = None
+_PG_POOL_LOCK = threading.Lock()
+
+
+def _get_postgres_pool(database_url):
+    """Create/reuse a small pool, rebuilding it if the configured DB URL changes."""
+    global _PG_POOL, _PG_POOL_URL_FINGERPRINT
+    fingerprint = hashlib.sha256(database_url.encode("utf-8")).hexdigest()
+    with _PG_POOL_LOCK:
+        if _PG_POOL is not None and _PG_POOL_URL_FINGERPRINT != fingerprint:
+            # Never log the URL. Closing the previous pool prevents stale .env or
+            # Streamlit-secret configuration from silently pointing at another DB.
+            _PG_POOL.close()
+            _PG_POOL = None
+        if _PG_POOL is None:
+            try:
+                from psycopg.rows import dict_row
+                from psycopg_pool import ConnectionPool
+            except ImportError as exc:
+                raise RuntimeError(
+                    "PostgreSQL pooling dependencies are missing. Install requirements.txt."
+                ) from exc
+            _PG_POOL = ConnectionPool(
+                conninfo=database_url,
+                min_size=1,
+                max_size=5,
+                timeout=10,
+                kwargs={
+                    "row_factory": dict_row,
+                    "connect_timeout": 15,
+                    "sslmode": "require",
+                    "prepare_threshold": None,
+                },
+                open=True,
+            )
+            _PG_POOL_URL_FINGERPRINT = fingerprint
+    return _PG_POOL
+
+
 def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    """Return a pooled PostgreSQL connection. LIFEWISE AI is PostgreSQL-only."""
+    database_url = _supabase_db_url()
+    if not database_url:
+        raise RuntimeError(
+            "Supabase PostgreSQL is not configured. Set SUPABASE_DB_URL "
+            "or DATABASE_URL in your environment or Streamlit secrets."
+        )
+    return _PGConnection(_get_postgres_pool(database_url))
 
 
 def init_db():
-    """Create tables and safely migrate older LIFEWISE databases."""
-    with connect() as conn:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            password_hash TEXT NOT NULL,
-            password_salt TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS user_profiles (
-            user_id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            education TEXT NOT NULL DEFAULT '',
-            interests TEXT NOT NULL DEFAULT '',
-            skills TEXT NOT NULL DEFAULT '',
-            age INTEGER,
-            gender TEXT NOT NULL DEFAULT '',
-            location TEXT NOT NULL DEFAULT '',
-            preferences TEXT NOT NULL DEFAULT
-                'Explain step by step and use practical examples.',
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS user_memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            category TEXT NOT NULL DEFAULT 'General',
-            approved INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS user_goals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            area TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'Active',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS user_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_user_memories_user
-            ON user_memories(user_id, id);
-        CREATE INDEX IF NOT EXISTS idx_user_goals_user
-            ON user_goals(user_id, id);
-        CREATE INDEX IF NOT EXISTS idx_user_messages_user
-            ON user_messages(user_id, id);
-        """)
-        goal_columns = {row["name"] for row in conn.execute("PRAGMA table_info(user_goals)").fetchall()}
-        for column, definition in (
-            ("target_date", "TEXT"),
-            ("weekly_hours", "INTEGER NOT NULL DEFAULT 5"),
-            ("starting_point", "TEXT NOT NULL DEFAULT 'Beginner'"),
-            ("success_measure", "TEXT NOT NULL DEFAULT ''"),
-            ("plan_mode", "TEXT NOT NULL DEFAULT 'Manual'"),
-            ("assessment_context", "TEXT NOT NULL DEFAULT ''"),
-        ):
-            if column not in goal_columns:
-                conn.execute(f"ALTER TABLE user_goals ADD COLUMN {column} {definition}")
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS goal_actions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            goal_id INTEGER NOT NULL,
-            phase TEXT NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            due_date TEXT,
-            status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','In Progress','Completed')),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            completed_at TEXT,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(goal_id) REFERENCES user_goals(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_goal_actions_owner_goal
-            ON goal_actions(user_id, goal_id, due_date, id);
-        CREATE TABLE IF NOT EXISTS goal_coach_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            goal_id INTEGER NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(goal_id) REFERENCES user_goals(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_goal_coach_owner_goal
-            ON goal_coach_messages(user_id, goal_id, id);
-        """)
-        columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()
-        }
-        if "email" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
-        profile_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(user_profiles)").fetchall()
-        }
-        if "profile_photo" not in profile_columns:
-            conn.execute("ALTER TABLE user_profiles ADD COLUMN profile_photo BLOB")
-        if "community_visible" not in profile_columns:
-            conn.execute("ALTER TABLE user_profiles ADD COLUMN community_visible INTEGER NOT NULL DEFAULT 0")
-        if "age" not in profile_columns:
-            conn.execute("ALTER TABLE user_profiles ADD COLUMN age INTEGER")
-        if "gender" not in profile_columns:
-            conn.execute("ALTER TABLE user_profiles ADD COLUMN gender TEXT NOT NULL DEFAULT ''")
-        if "location" not in profile_columns:
-            conn.execute("ALTER TABLE user_profiles ADD COLUMN location TEXT NOT NULL DEFAULT ''")
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS direct_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender_id INTEGER NOT NULL,
-            recipient_id INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            read_at TEXT,
-            FOREIGN KEY(sender_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(recipient_id) REFERENCES users(id) ON DELETE CASCADE,
-            CHECK(sender_id <> recipient_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_dm_pair_id
-            ON direct_messages(sender_id, recipient_id, id);
-        CREATE INDEX IF NOT EXISTS idx_dm_recipient_read
-            ON direct_messages(recipient_id, read_at, id);
-        CREATE TABLE IF NOT EXISTS community_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender_id INTEGER NOT NULL,
-            content TEXT NOT NULL DEFAULT '',
-            image BLOB,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(sender_id) REFERENCES users(id) ON DELETE CASCADE,
-            CHECK(length(content) <= 2000)
-        );
-        CREATE INDEX IF NOT EXISTS idx_community_messages_id
-            ON community_messages(id);
-        CREATE TABLE IF NOT EXISTS community_message_hidden (
-            user_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            PRIMARY KEY(user_id, message_id),
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(message_id) REFERENCES community_messages(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS direct_message_hidden (
-            user_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            PRIMARY KEY(user_id, message_id),
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(message_id) REFERENCES direct_messages(id) ON DELETE CASCADE
-        );
-        """)
-        # Version 7: optional file attachments for private and community messages.
-        for table in ("direct_messages", "community_messages"):
-            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            for column, definition in (
-                ("attachment_name", "TEXT"),
-                ("attachment_mime", "TEXT"),
-                ("attachment_size", "INTEGER"),
-                ("attachment_data", "BLOB"),
-            ):
-                if column not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_dm_sender_recipient_id ON direct_messages(sender_id, recipient_id, id DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_dm_recipient_sender_id ON direct_messages(recipient_id, sender_id, id DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_public_profiles_name ON user_profiles(community_visible, name COLLATE NOCASE)")
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
-            ON users(email COLLATE NOCASE)
-            WHERE email IS NOT NULL
-        """)
+    """Apply the idempotent PostgreSQL schema; no SQLite fallback is supported."""
+    schema_path = Path(__file__).with_name("supabase_schema.sql")
+    if not schema_path.exists():
+        raise RuntimeError("supabase_schema.sql is missing from the deployment package.")
 
-        # V20 active execution: check-ins, reported obstacles and evidence records.
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS goal_checkins (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            goal_id INTEGER NOT NULL,
-            checkin_date TEXT NOT NULL,
-            completed_count INTEGER NOT NULL DEFAULT 0,
-            energy INTEGER NOT NULL DEFAULT 3,
-            reflection TEXT NOT NULL DEFAULT '',
-            blocker TEXT NOT NULL DEFAULT '',
-            next_focus TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(goal_id) REFERENCES user_goals(id) ON DELETE CASCADE,
-            UNIQUE(user_id, goal_id, checkin_date)
-        );
-        CREATE INDEX IF NOT EXISTS idx_goal_checkins_owner_goal
-            ON goal_checkins(user_id, goal_id, checkin_date DESC);
-        CREATE TABLE IF NOT EXISTS goal_problems (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            goal_id INTEGER NOT NULL,
-            problem TEXT NOT NULL,
-            impact TEXT NOT NULL DEFAULT '',
-            solution TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'Open' CHECK(status IN ('Open','In progress','Resolved')),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            resolved_at TEXT,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(goal_id) REFERENCES user_goals(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_goal_problems_owner_goal
-            ON goal_problems(user_id, goal_id, id DESC);
-        CREATE TABLE IF NOT EXISTS goal_evidence (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            goal_id INTEGER NOT NULL,
-            action_id INTEGER,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            file_name TEXT,
-            mime_type TEXT,
-            file_data BLOB,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY(goal_id) REFERENCES user_goals(id) ON DELETE CASCADE,
-            FOREIGN KEY(action_id) REFERENCES goal_actions(id) ON DELETE SET NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_goal_evidence_owner_goal
-            ON goal_evidence(user_id, goal_id, id DESC);
-        """)
+    # The shipped schema contains ordinary DDL statements and no procedural
+    # function bodies, so semicolon splitting is safe for this project schema.
+    schema_sql = schema_path.read_text(encoding="utf-8")
+    schema_sql = re.sub(r"(?m)^\s*--.*?$", "", schema_sql)
+    statements = [part.strip() for part in schema_sql.split(";") if part.strip()]
+    with connect() as conn:
+        for statement in statements:
+            conn.execute(statement)
 
 
 def _hash_password(password, salt_hex=None):
@@ -266,52 +161,105 @@ def _valid_email(email):
     ) is not None
 
 
+def _verify_password(password, stored_hash, stored_salt):
+    """Verify the current PBKDF2-SHA256 format without leaking comparison details."""
+    if not isinstance(password, str) or not isinstance(stored_hash, str):
+        return False
+    if isinstance(stored_salt, memoryview):
+        stored_salt = stored_salt.tobytes()
+    if isinstance(stored_salt, bytes):
+        stored_salt = stored_salt.decode("ascii", errors="strict")
+    if not isinstance(stored_salt, str):
+        return False
+    try:
+        candidate_hash, _ = _hash_password(password, stored_salt)
+    except (ValueError, TypeError, UnicodeError):
+        return False
+    return hmac.compare_digest(candidate_hash, stored_hash.strip().lower())
+
+
 def register_user(email, password):
-    email = email.strip().lower()
+    email = (email or "").strip().lower()
     if not _valid_email(email):
         return False, "Please enter a valid email address.", None
-    if len(password) < 8:
+    if not isinstance(password, str) or len(password) < 8:
         return False, "Password must contain at least 8 characters.", None
     password_hash, salt = _hash_password(password)
     try:
+        # User and profile are created in one PostgreSQL transaction. Explicit
+        # RETURNING avoids relying on a driver-specific lastrowid implementation.
         with connect() as conn:
-            cursor = conn.execute(
+            inserted = conn.execute(
                 """INSERT INTO users
                    (username, email, password_hash, password_salt)
-                   VALUES (?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?) RETURNING id""",
                 (email, email, password_hash, salt)
-            )
-            user_id = cursor.lastrowid
+            ).fetchone()
+            if not inserted or inserted.get("id") is None:
+                raise RuntimeError("PostgreSQL did not return the new account ID.")
+            user_id = int(inserted["id"])
             conn.execute(
-                "INSERT INTO user_profiles(user_id) VALUES (?)", (user_id,)
+                "INSERT INTO user_profiles(user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
+                (user_id,)
             )
-        return True, "Account created successfully.", {
+            # Verify the exact row before commit. This catches schema/driver
+            # mismatches at account creation rather than producing a broken login.
+            saved = conn.execute(
+                "SELECT id, email, password_hash, password_salt FROM users WHERE id=?",
+                (user_id,)
+            ).fetchone()
+            profile = conn.execute(
+                "SELECT user_id FROM user_profiles WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if not saved or not profile or not _verify_password(
+                password, saved["password_hash"], saved["password_salt"]
+            ):
+                raise RuntimeError(
+                    "Account verification failed before commit. No account was confirmed."
+                )
+        return True, "Account created and verified successfully.", {
             "id": user_id, "email": email, "username": email
         }
-    except sqlite3.IntegrityError:
-        return False, "This email address is already registered. Please log in.", None
+    except Exception as exc:
+        try:
+            import psycopg
+            integrity_error = isinstance(exc, psycopg.IntegrityError)
+        except ImportError:
+            integrity_error = False
+        if integrity_error:
+            return False, "This email address is already registered. Please log in.", None
+        raise
 
 
 def authenticate_user(email, password):
-    email = email.strip().lower()
+    email = (email or "").strip().lower()
+    if not email or not isinstance(password, str) or not password:
+        return None
     with connect() as conn:
         row = conn.execute(
             """SELECT id, username, email, password_hash, password_salt
                FROM users
-               WHERE (email = ? COLLATE NOCASE)
-                  OR (email IS NULL AND username = ? COLLATE NOCASE)
+               WHERE LOWER(NULLIF(BTRIM(email), '')) = LOWER(?)
+                  OR LOWER(username) = LOWER(?)
                LIMIT 1""",
             (email, email)
         ).fetchone()
-    if not row:
+    if not row or not _verify_password(
+        password, row.get("password_hash"), row.get("password_salt")
+    ):
         return None
-    candidate_hash, _ = _hash_password(password, row["password_salt"])
-    if not hmac.compare_digest(candidate_hash, row["password_hash"]):
-        return None
+    # Older PostgreSQL accounts may be missing a profile row if an earlier
+    # registration was interrupted. Repair only this dependent row after a
+    # successful password check; never alter the account or password record.
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO user_profiles(user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
+            (int(row["id"]),)
+        )
     return {
-        "id": row["id"],
-        "email": row["email"],
-        "username": row["email"] or row["username"]
+        "id": int(row["id"]),
+        "email": row.get("email") or row["username"],
+        "username": row.get("email") or row["username"]
     }
 
 
@@ -378,12 +326,25 @@ def list_public_users(query="", exclude_user_id=None, limit=50):
         params.append(exclude_user_id)
     if query and query.strip():
         term = f"%{query.strip()}%"
-        sql += " AND (p.name LIKE ? OR p.interests LIKE ? OR p.education LIKE ? OR p.location LIKE ?)"
+        sql += " AND (p.name ILIKE ? OR p.interests ILIKE ? OR p.education ILIKE ? OR p.location ILIKE ?)"
         params.extend([term, term, term, term])
-    sql += " ORDER BY p.name COLLATE NOCASE LIMIT ?"
+    sql += " ORDER BY p.name LIMIT ?"
     params.append(int(limit))
     with connect() as conn:
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def get_public_user(user_id):
+    """Fetch one opted-in member profile without scanning the directory."""
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT u.id, p.name, p.education, p.interests, p.skills, p.age,
+                      p.gender, p.location, p.profile_photo
+               FROM users u JOIN user_profiles p ON p.user_id=u.id
+               WHERE u.id=? AND p.community_visible=1""",
+            (int(user_id),)
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def send_direct_message(sender_id, recipient_id, content, attachment=None):
@@ -416,7 +377,7 @@ def get_direct_messages(user_id, other_user_id, limit=100):
         rows = conn.execute("""
             SELECT m.id, m.sender_id, m.recipient_id, m.content, m.created_at,
                    m.read_at, m.attachment_name, m.attachment_mime,
-                   m.attachment_size, m.attachment_data, p.name AS sender_name,
+                   m.attachment_size, p.name AS sender_name,
                    p.profile_photo AS sender_photo
             FROM direct_messages m
             JOIN user_profiles p ON p.user_id=m.sender_id
@@ -431,30 +392,50 @@ def get_direct_messages(user_id, other_user_id, limit=100):
         return [dict(row) for row in reversed(rows)]
 
 
+def get_direct_message_attachment(user_id, other_user_id, message_id):
+    """Fetch one attachment only after the caller requests its download."""
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT attachment_name, attachment_mime, attachment_size, attachment_data
+               FROM direct_messages
+               WHERE id=? AND ((sender_id=? AND recipient_id=?)
+                            OR (sender_id=? AND recipient_id=?))""",
+            (int(message_id), int(user_id), int(other_user_id),
+             int(other_user_id), int(user_id))
+        ).fetchone()
+        return dict(row) if row else None
+
+
 def list_conversations(user_id, limit=50):
-    """Return one latest-message preview per conversation for this user only."""
+    """Return compact conversation previews; never load attachment BLOBs here."""
     with connect() as conn:
         rows = conn.execute("""
-            WITH conversation_rows AS (
-                SELECT CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END AS other_id,
-                       id, content, created_at,
-                       CASE WHEN sender_id=? THEN 0 ELSE 1 END AS incoming
+            WITH pairs AS (
+                SELECT DISTINCT recipient_id AS other_id
+                FROM direct_messages WHERE sender_id=?
+                UNION
+                SELECT DISTINCT sender_id AS other_id
+                FROM direct_messages WHERE recipient_id=?
+            )
+            SELECT pair.other_id, p.name, p.profile_photo,
+                   latest.content, latest.created_at,
+                   (SELECT COUNT(*) FROM direct_messages unread
+                    WHERE unread.sender_id=pair.other_id
+                      AND unread.recipient_id=? AND unread.read_at IS NULL) AS unread_count
+            FROM pairs pair
+            JOIN user_profiles p ON p.user_id=pair.other_id
+            JOIN LATERAL (
+                SELECT m.content, m.created_at, m.id
                 FROM direct_messages m
-                WHERE (sender_id=? OR recipient_id=?)
+                WHERE ((m.sender_id=? AND m.recipient_id=pair.other_id)
+                    OR (m.sender_id=pair.other_id AND m.recipient_id=?))
                   AND NOT EXISTS (
                     SELECT 1 FROM direct_message_hidden h
                     WHERE h.message_id=m.id AND h.user_id=?
                   )
-            ), ranked AS (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY other_id ORDER BY id DESC) AS rn
-                FROM conversation_rows
-            )
-            SELECT r.other_id, p.name, p.profile_photo, r.content, r.created_at,
-                   (SELECT COUNT(*) FROM direct_messages unread
-                    WHERE unread.sender_id=r.other_id AND unread.recipient_id=?
-                      AND unread.read_at IS NULL) AS unread_count
-            FROM ranked r JOIN user_profiles p ON p.user_id=r.other_id
-            WHERE r.rn=1 ORDER BY r.id DESC LIMIT ?
+                ORDER BY m.id DESC LIMIT 1
+            ) latest ON TRUE
+            ORDER BY latest.id DESC LIMIT ?
         """, (user_id, user_id, user_id, user_id, user_id, user_id, int(limit))).fetchall()
         return [dict(row) for row in rows]
 
@@ -593,6 +574,16 @@ def get_approved_memories(user_id, limit=50):
         return [dict(r) for r in rows]
 
 
+def count_approved_memories(user_id):
+    """Return the overview count without loading memory text or attachments."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM user_memories WHERE user_id=? AND approved=1",
+            (user_id,),
+        ).fetchone()
+        return int(row["total"] if row else 0)
+
+
 def update_memory(user_id, memory_id, content, category=None, approved=None):
     content = content.strip()
     if not content:
@@ -726,16 +717,35 @@ def list_goal_actions(user_id, goal_id):
 
 
 def update_goal_action_status(user_id, action_id, status):
-    if status not in ("Pending", "In Progress", "Completed"):
+    """Persist an action transition and verify it before returning success.
+
+    The explicit commit and read-back make the write boundary unambiguous:
+    callers only report success after a SELECT sees the requested value.
+    Ownership is enforced in the UPDATE itself.
+    """
+    allowed = ("Pending", "In Progress", "Completed")
+    if status not in allowed:
         raise ValueError("Invalid action status.")
+
     with connect() as conn:
         cur = conn.execute(
             """UPDATE goal_actions
-               SET status=?, completed_at=CASE WHEN ?='Completed' THEN CURRENT_TIMESTAMP ELSE NULL END
+               SET status=?,
+                   completed_at=CASE
+                       WHEN ?='Completed' THEN COALESCE(completed_at, CURRENT_TIMESTAMP)
+                       ELSE NULL
+                   END
                WHERE id=? AND user_id=?""",
             (status, status, action_id, user_id)
         )
-        return cur.rowcount > 0
+        if cur.rowcount != 1:
+            return False
+
+        saved = conn.execute(
+            "SELECT status FROM goal_actions WHERE id=? AND user_id=?",
+            (action_id, user_id)
+        ).fetchone()
+        return bool(saved and saved["status"] == status)
 
 
 def add_custom_goal_action(user_id, goal_id, title, description="", due_date=None, phase="My actions"):
